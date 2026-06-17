@@ -1,8 +1,9 @@
 # LP-TP-2 — Linguagens de Programação 2026-1 (UFAM)
 
-**Professor:** Dr. Marco Cristo
+## Alunos
 
-Lista de Exercícios II: Programação OO, Meta-programação, Agentes e LLMs.
+ - Luiz Henrique Barbosa Costa (22351234)
+
 
 ---
 
