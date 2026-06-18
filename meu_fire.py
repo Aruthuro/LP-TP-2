@@ -11,7 +11,8 @@ from pathlib import Path
 def carregar_modulo(caminho):
     caminho = Path(caminho)
     if not caminho.exists():
-        print(f"Erro: Arquivo '{caminho}' não encontrado")
+        caminho_str = str(caminho).replace("\\", "/")
+        print(f"Erro: Arquivo '{caminho_str}' não encontrado")
         sys.exit(1)
 
     nome_modulo = caminho.stem

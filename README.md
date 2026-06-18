@@ -3,7 +3,7 @@
 ## Alunos
 
  - Luiz Henrique Barbosa Costa (22351234)
-
+ - Arthur Vinício Capucho Silva (22351675)
 
 ---
 
