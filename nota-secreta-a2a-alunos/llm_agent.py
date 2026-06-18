@@ -4,11 +4,18 @@ from __future__ import annotations
 
 Usa LLM no núcleo semântico de todas as decisões, com fallbacks heurísticos
 para robustez contra timeouts e respostas mal formatadas.
+
+Estratégia:
+  - choose_card: LLM pontua cada carta individualmente por potencial de ambiguidade
+  - send_clue: dica no ponto ideal (goldilocks) — específica mas não óbvia
+  - select_card_by_clue: "qual carta o narrador provavelmente escolheu?"
+  - vote: duas etapas — elimina cartas impossíveis, depois ranqueia
 """
 
 import argparse
 import logging
 import random
+import re
 from typing import Any, Dict, List
 
 from base_agent import BaseAgent
@@ -34,54 +41,72 @@ class LLMAgent(BaseAgent):
         if not self.hand:
             raise RuntimeError("Hand is empty")
 
-        # Tenta usar LLM para escolher a melhor carta para ser narrador
-        cards_str = "\n".join(
-            f"{i}: {song['title']} - {song['lyrics'][:120]}"
-            for i, song in enumerate(self.hand)
-        )
-        prompt = (
-            "Você é um jogador de Dixit. Precisa escolher qual carta da sua mão "
-            "será a melhor para ser o narrador.\n"
-            "A melhor carta é aquela que permite criar uma dica curta e criativa "
-            "(max 6 palavras) que faça alguns outros jogadores acertarem, "
-            "mas não todos.\n\n"
-            f"Suas cartas:\n{cards_str}\n\n"
-            "Analise cada carta e retorne APENAS o número da carta escolhida (0-3).\n"
-            "Escolha:"
-        )
+        scores: List[float] = []
+        for i, song in enumerate(self.hand):
+            score = await self._rate_card_ambiguity(song, i)
+            scores.append(score)
 
-        raw = await self.llm_generate(prompt, max_tokens=10, temperature=0.3, stop=["\n"])
-        choice = self._parse_song_choice(raw.strip(), len(self.hand))
-
-        if choice is None or choice < 0 or choice >= len(self.hand):
-            LOGGER.warning(f"[{self.name}] LLM retornou escolha inválida: '{raw}', usando fallback")
-            scores = [self._optimality_score(song) for song in self.hand]
-            choice = max(range(len(scores)), key=lambda i: scores[i])
+        best_score = max(scores)
+        best_indices = [i for i, s in enumerate(scores) if s == best_score]
+        choice = random.choice(best_indices)
 
         chosen = self.hand[choice]
-        LOGGER.info(f"[{self.name}] Narrador escolheu: {chosen['title']}")
+        LOGGER.info(f"[{self.name}] Narrador escolheu: {chosen['title']} (score={scores[choice]:.2f})")
         return {"chosen_card": chosen}
+
+    async def _rate_card_ambiguity(self, song: Dict[str, Any], idx: int) -> float:
+        lyrics_preview = " ".join(song.get("lyrics", "").split()[:60])
+        prompt = (
+            "Você é um especialista em Dixit. Preciso que avalie uma carta para usar como narrador.\n"
+            "A melhor carta é aquela que permite criar uma dica de até 6 palavras que:\n"
+            "  - seja específica o suficiente para que 1 a 3 jogadores acertem\n"
+            "  - seja vaga o suficiente para que os outros errem\n"
+            "  - NÃO seja tão óbvia que todos acertem (0 pontos)\n"
+            "  - NÃO seja tão abstrata que ninguém acerte (0 pontos)\n\n"
+            f"Carta {idx}: \"{song['title']}\"\n"
+            f"Letra: {lyrics_preview}\n\n"
+            "Responda APENAS com um número de 0 a 10, onde:\n"
+            "  0 = péssima para ser narrador\n"
+            "  10 = excelente (permite dica no ponto ideal)\n"
+            "Nota:"
+        )
+
+        raw = await self.llm_generate(prompt, max_tokens=5, temperature=0.3, stop=["\n"])
+        try:
+            score = float(raw.strip())
+        except ValueError:
+            nums = re.findall(r"[-+]?\d*\.?\d+", raw)
+            if nums:
+                score = float(nums[0])
+            else:
+                LOGGER.warning(f"[{self.name}] Nota inválida da LLM para carta {idx}: '{raw}', usando fallback")
+                score = self._optimality_score(song)
+
+        return max(0.0, min(10.0, score))
 
     @tool()
     async def send_clue(self, lyrics: str, max_words: int = 6) -> Dict[str, Any]:
-        short_lyrics = " ".join(lyrics.split()[:80])
+        short_lyrics = " ".join(lyrics.split()[:60])
 
         prompt = (
-            "Crie uma dica curta e criativa para um jogo de associacao.\n"
-            f"Limite: maximo {max_words} palavras.\n"
-            "A dica deve capturar o tema, sentimento ou essencia da musica, "
-            "sem citar palavras literais da letra.\n"
-            "Responda APENAS com a dica, sem explicacoes.\n\n"
+            "Crie uma dica curta para um jogo de associacao de musicas.\n"
+            f"Limite: maximo {max_words} palavras.\n\n"
+            "A dica deve estar no ponto ideal:\n"
+            "  - específica o suficiente para capturar a essencia da musica\n"
+            "  - vaga o suficiente para enganar alguns jogadores\n"
+            "  - NÃO use palavras do titulo da musica\n"
+            "  - NÃO copie trechos da letra\n"
+            "  - seja criativa e use metaforas ou sentimentos\n\n"
             f"Letra da musica:\n{short_lyrics}\n\n"
-            "Dica:"
+            "Dica (apenas a dica, sem explicacoes):"
         )
 
-        raw = await self.llm_generate(prompt, max_tokens=20, temperature=0.8, stop=["\n\n", "###"])
+        raw = await self.llm_generate(prompt, max_tokens=20, temperature=0.5, stop=["\n\n", "###"])
 
         clue = self._sanitize_clue(raw.strip(), max_words=max_words, lyrics=lyrics)
 
-        if not clue:
-            LOGGER.warning(f"[{self.name}] Dica vazia apos sanitizacao, usando fallback")
+        if not clue or len(clue.split()) < 2:
+            LOGGER.warning(f"[{self.name}] Dica invalida apos sanitizacao, usando fallback")
             clue = self._fallback_clue_from_lyrics(lyrics, max_words=max_words)
 
         LOGGER.info(f"[{self.name}] Dica gerada: '{clue}'")
@@ -93,23 +118,26 @@ class LLMAgent(BaseAgent):
             raise RuntimeError("Hand is empty")
 
         cards_str = "\n".join(
-            f"{i}: {song['title']} - {song['lyrics'][:120]}"
+            f"{i}: \"{song['title']}\" - {song['lyrics'][:100]}"
             for i, song in enumerate(self.hand)
         )
+
         prompt = (
             "Voce esta jogando Dixit. O narrador deu uma dica.\n"
-            "Escolha qual carta da SUA mao melhor combina com a dica.\n"
+            "Das 4 cartas na SUA mao, qual delas o narrador ESCOLHEU como a melhor "
+            "representacao para essa dica?\n"
+            "Pense: a dica foi feita para descrever UMA musica especifica.\n"
             "Responda APENAS com o numero da carta (0-3).\n\n"
             f"Dica: \"{clue}\"\n\n"
             f"Suas cartas:\n{cards_str}\n\n"
-            "Carta que MELHOR combina com a dica (numero):"
+            "Carta que o narrador escolheu (numero):"
         )
 
         raw = await self.llm_generate(prompt, max_tokens=10, temperature=0.2, stop=["\n"])
         choice = self._parse_song_choice(raw.strip(), len(self.hand))
 
         if choice is None or choice < 0 or choice >= len(self.hand):
-            LOGGER.warning(f"[{self.name}] LLM retornou escolha invalida: '{raw}', usando fallback")
+            LOGGER.warning(f"[{self.name}] LLM escolha invalida: '{raw}', usando fallback")
             scores = [self._score_song_for_clue(song, clue) for song in self.hand]
             best_score = max(scores)
             best_indices = [i for i, s in enumerate(scores) if s == best_score]
@@ -124,26 +152,26 @@ class LLMAgent(BaseAgent):
         my_idx = next(i for i, option in enumerate(options) if option["id"] == my_chosen_card["id"])
 
         opts_str = "\n".join(
-            f"{i}: {option['title']} - {option['lyrics'][:100]}"
+            f"{i}: \"{option['title']}\" - {option['lyrics'][:80]}"
             for i, option in enumerate(options)
         )
+
         prompt = (
             "Voce esta jogando Dixit. O narrador deu uma dica.\n"
             "Abaixo estao as 6 cartas jogadas nesta rodada (incluindo a sua).\n"
-            "A carta do narrador esta entre elas.\n"
-            "Escolha as DUAS cartas que tem MAIS chance de serem a carta do narrador.\n"
-            "Responda APENAS com os dois numeros, separados por virgula (ex: 2, 5).\n"
-            "Nao escolha sua propria carta (indice {my_idx}).\n\n"
+            "PRIMEIRO: elimine as cartas que claramente NAO combinam com a dica.\n"
+            "DEPOIS: das cartas restantes, escolha as DUAS com MAIS chance de serem a carta do narrador.\n\n"
             f"Dica: \"{clue}\"\n\n"
             f"Cartas:\n{opts_str}\n\n"
-            "Meus 2 votos (numeros separados por virgula):"
+            "Responda APENAS com os numeros das 2 cartas, separados por virgula (ex: 2,5).\n"
+            f"Nao escolha sua propria carta (indice {my_idx}).\n"
+            "Votos:"
         )
 
         raw = await self.llm_generate(prompt, max_tokens=10, temperature=0.2, stop=["\n"])
         LOGGER.info(f"[{self.name}] Voto LLM raw: '{raw}'")
 
         votes: List[int] = []
-        import re
         nums = [int(x) for x in re.findall(r"\d+", raw)]
         for n in nums:
             if 0 <= n < len(options) and n != my_idx and n not in votes:
@@ -175,13 +203,6 @@ class LLMAgent(BaseAgent):
 
         LOGGER.info(f"[{self.name}] Votos finais: {votes}")
         return {"votes": votes[:2]}
-
-    def _parse_song_choice(self, response: str, n_options: int) -> int | None:
-        nums = [int(x) for x in __import__('re').findall(r"\d+", response)]
-        for n in nums:
-            if 0 <= n < n_options:
-                return n
-        return None
 
 
 def main() -> None:

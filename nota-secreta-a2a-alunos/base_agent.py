@@ -331,23 +331,49 @@ class BaseAgent:
 
     def _score_song_for_clue(self, song: Dict[str, Any], clue: str) -> float:
         clue_words = set(self._extract_keywords(clue))
-        song_words = set(self._song_keywords(song, limit=20))
+        song_words = set(self._song_keywords(song, limit=30))
         overlap = len(clue_words & song_words)
-        title_bonus = 0.5 if any(word in song.get("title", "").lower() for word in clue_words) else 0.0
-        return overlap + title_bonus
+
+        title = song.get("title", "").lower()
+        title_match = 3.0 if any(w in title for w in clue_words) else 0.0
+
+        total_text = song.get("lyrics", "").lower() + " " + title
+        rare_bonus = 0.0
+        for w in clue_words & song_words:
+            freq = total_text.count(w)
+            if freq <= 2 and len(w) > 3:
+                rare_bonus += 1.0
+
+        return overlap * 2.0 + title_match + rare_bonus
 
     def _optimality_score(self, song: Dict[str, Any]) -> float:
         lyrics = song.get("lyrics", "")
-        lyrics_len = len(lyrics)
-        score = 1.0 - abs(lyrics_len - 200) / 200
         words = re.findall(r"[a-záàâãéêíóôõúç]+", lyrics.lower())
         total_words = len(words)
+
+        if total_words < 10:
+            return 2.0
+
         unique_words = len(set(words))
-        if total_words:
-            score += unique_words / total_words
-        if "amor" in lyrics.lower():
-            score -= 0.3
-        return score
+        diversity = min(unique_words / max(total_words, 1), 1.0) * 5.0
+
+        content_words = [w for w in words if len(w) > 2]
+        content_count = len(content_words)
+        if content_count < 10:
+            length_score = 0.0
+        elif content_count < 30:
+            length_score = content_count / 30.0 * 3.0
+        elif content_count < 150:
+            length_score = 3.0
+        else:
+            length_score = max(0.0, 3.0 - (content_count - 150) / 50.0)
+
+        freq = Counter(words)
+        rare_words = sum(1 for w in content_words if freq[w] <= 2)
+        rare_ratio = rare_words / max(len(content_words), 1)
+        rare_bonus = rare_ratio * 2.0
+
+        return diversity + length_score + rare_bonus
 
     def _mock_llm_response(self, prompt: str, max_tokens: int = 40) -> str:
         words = self._extract_keywords(prompt)
